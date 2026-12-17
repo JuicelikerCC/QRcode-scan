@@ -22,12 +22,14 @@
   button { background:#2d7ff9; color:#fff; border:0; border-radius:8px; padding:11px 18px; font-size:14px; cursor:pointer; width:100%; margin-top:8px; }
   button:disabled { background:#3a404b; color:#7a808a; cursor:not-allowed; }
   .ok { color:#34a853; } .bad { color:#f28b82; } .warn { color:#fdd663; }
+  .btn2 { background:#1b1e24; color:#e8eaed; border:1px solid #3a404b; }
+  #staticText { white-space:pre-wrap; word-break:break-all; font-family:inherit; font-size:14px; line-height:1.6; margin:10px 0; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>二维码喷泉传输 · 接收端</h1>
-  <div class="sub">把屏幕上的二维码放进取景框,保持稳住。可从任意时刻开始扫。</div>
+  <h1>二维码接收端</h1>
+  <div class="sub">静态文本码 + 动态喷泉文件流,一个页面全支持。对准屏幕即可。</div>
 
   <div id="view">
     <video id="video" playsinline autoplay muted></video>
@@ -38,11 +40,19 @@
   <button id="startCam">开启摄像头</button>
 
   <div class="card">
-    <div class="stat" id="stat">等待描述帧…</div>
+    <div class="stat" id="stat">等待识别…(静态文本码 / 动态文件流都可以)</div>
     <div class="p"><i id="fill"></i></div>
     <div class="stat" id="detail"></div>
     <button id="save" disabled>保存文件</button>
   </div>
+
+  <div class="card" id="textCard" style="display:none;">
+    <div class="stat" style="color:#34a853; font-size:13px;">✔ 识别到静态文本</div>
+    <div id="textOut" style="background:#0f1115; border:1px solid #2a2f38; border-radius:8px; padding:12px; margin-top:10px; font-size:14px; line-height:1.6; word-break:break-all; max-height:320px; overflow:auto;"></div>
+    <button id="copyText" class="btn2">复制文本</button>
+  </div>
+
+  <button id="reset" class="btn2" style="display:none;">清空 / 重新扫描</button>
 </div>
 
 <script src="jsqr.min.js"></script>
@@ -55,20 +65,45 @@
   const srcFrames=new Map();   // idx -> Uint8Array(chunk)
   const repFrames=new Map();   // idx -> {mask:Uint8Array(K), data:Uint8Array(chunk)}
   let solved=false, resultBytes=null;
+  let lastPlainText='', lastPlainAt=0;   // 静态文本去重
 
   const b64ToBytes=(b64)=>{ const s=atob(b64),o=new Uint8Array(s.length); for(let i=0;i<s.length;i++)o[i]=s.charCodeAt(i)|0; return o; };
   function crc32(u8){ let c,crc=0xFFFFFFFF; for(let i=0;i<u8.length;i++){c=(crc^u8[i])&0xFF;for(let k=0;k<8;k++)c=(c&1)?(0xEDB88320^(c>>>1)):(c>>>1);crc=(crc>>>8)^c;} return (crc^0xFFFFFFFF)>>>0; }
   function xorInto(dst,src){ for(let i=0;i<dst.length;i++) dst[i]^=src[i]||0; }
 
+  // 静态文本:普通二维码内容,直接显示 + 复制。带去重,避免同一个码刷屏。
+  function handlePlain(text){
+    if(text===lastPlainText && Date.now()-lastPlainAt<1500) return;
+    lastPlainText=text; lastPlainAt=Date.now();
+    $('stat').innerHTML='<span class="ok">✔ 静态文本(无需解码)</span>';
+    $('fill').style.width='100%';
+    $('detail').textContent=text.length+' 字符';
+    $('textOut').textContent=text;
+    $('textCard').style.display='block';
+    $('reset').style.display='block';
+    $('msg').textContent='已识别文本,可点「复制文本」';
+  }
+
   function handleText(text){
     const parts=text.split('|');
+    // 喷泉帧特征:首段是 D/S/R 且字段数吻合。否则一律当静态文本。
+    const isFrame=(parts[0]==='D'&&parts.length===6)||
+                  (parts[0]==='S'&&parts.length===3)||
+                  (parts[0]==='R'&&parts.length===4);
+    if(!isFrame){
+      // 已经在传文件时不接受静态文本,避免轮播中的杂帧干扰
+      if(K===0) handlePlain(text);
+      return;
+    }
+
     if(parts[0]==='D' && parts.length===6){
       const k=parseInt(parts[1],10), ch=parseInt(parts[2],10);
       if(!k||!ch||k>20000||ch>5000) return;
       K=k; chunk=ch;
       name=new TextDecoder().decode(b64ToBytes(parts[3]));
       origLen=parseInt(parts[4],10); origCrc=parseInt(parts[5],10)>>>0;
-      $('msg').textContent='已识别:'+name+' · 需要 '+K+' 块';
+      $('textCard').style.display='none';
+      $('msg').textContent='已识别文件:'+name+' · 需要 '+K+' 块';
       update();
       return;
     }
@@ -145,6 +180,33 @@
     const url=URL.createObjectURL(new Blob([resultBytes]));
     const a=document.createElement('a'); a.href=url; a.download=name||'received.bin'; a.click();
     setTimeout(()=>URL.revokeObjectURL(url),1000);
+  };
+
+  $('copyText').onclick=async()=>{
+    const txt=$('textOut').textContent;
+    try{
+      if(navigator.clipboard&&navigator.clipboard.writeText) await navigator.clipboard.writeText(txt);
+      else throw 0;
+      $('copyText').textContent='✔ 已复制';
+    }catch(e){
+      // 降级:选中文本让用户手动复制
+      const r=document.createRange(); r.selectNodeContents($('textOut'));
+      const sel=window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+      $('copyText').textContent='已选中,长按复制';
+    }
+    setTimeout(()=>$('copyText').textContent='复制文本',2500);
+  };
+
+  $('reset').onclick=()=>{
+    K=0; chunk=0; name=''; origLen=0; origCrc=0; solved=false; resultBytes=null;
+    srcFrames.clear(); repFrames.clear(); lastPlainText='';
+    $('textCard').style.display='none';
+    $('reset').style.display='none';
+    $('save').disabled=true;
+    $('stat').innerHTML='等待识别…(静态文本码 / 动态文件流都可以)';
+    $('detail').textContent='';
+    $('fill').style.width='0';
+    $('msg').textContent='对准屏幕二维码,保持稳住';
   };
 
   function loop(){
