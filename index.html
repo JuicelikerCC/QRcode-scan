@@ -103,7 +103,7 @@
       name=new TextDecoder().decode(b64ToBytes(parts[3]));
       origLen=parseInt(parts[4],10); origCrc=parseInt(parts[5],10)>>>0;
       $('textCard').style.display='none';
-      $('msg').textContent='已识别文件:'+name+' · 需要 '+K+' 块';
+      $('msg').textContent='已识别文件:'+name+' · 需 '+K+' 个源块(漏扫会用修复帧补)';
       update();
       return;
     }
@@ -126,13 +126,19 @@
   function update(){
     if(solved) return;
     const got=srcFrames.size+repFrames.size;
-    $('stat').innerHTML='已收 <b>'+got+'</b> / '+K+' 块';
-    $('fill').style.width=Math.min(100,Math.round(got/K*100))+'%';
-    if(got>=K){
-      $('detail').innerHTML='<span class="warn">收集够了,正在解码…</span>';
+    const srcCount=srcFrames.size;
+    // 口径说清楚:"K"是需要还原的源块数,不是要扫的帧数。
+    // 轮播里还有描述帧 + 修复帧,所以实际扫到的帧数会 >K,这是正常的。
+    $('stat').innerHTML='已收 <b>'+got+'</b> 帧 · 源块 <b>'+srcCount+'</b>/'+K;
+    $('fill').style.width=Math.min(100,Math.round(srcCount/K*100))+'%';
+    // 每收到新帧都尝试解码:源块收齐就能立刻还原,不必等修复帧凑数。
+    // 高斯消元是 O(K²),手机上别每帧都算 —— 每 6 帧试一次,源块满则立即试。
+    solveTick=(solveTick||0)+1;
+    if(srcCount>=K || solveTick%6===0){
+      $('detail').innerHTML='<span class="warn">正在解码…(已收 '+got+' 帧)</span>';
       trySolve();
     } else {
-      $('detail').innerHTML='<span class="warn">收齐任意 '+K+' 块即可还原;漏扫、乱序都不怕</span>';
+      $('detail').innerHTML='<span class="warn">需要 '+K+' 个源块;漏扫的会用修复帧补上,继续扫</span>';
     }
   }
 
