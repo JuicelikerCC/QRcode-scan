@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<title>二维码喷泉传输 · 接收端</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system, "Microsoft YaHei", sans-serif; background:#0f1115; color:#e8eaed; }
+  .wrap { max-width:640px; margin:0 auto; padding:18px; }
+  h1 { font-size:19px; margin:0 0 4px; }
+  .sub { color:#9aa0a6; font-size:12px; margin-bottom:16px; }
+  #view { position:relative; width:100%; border-radius:12px; overflow:hidden; background:#000; }
+  video { width:100%; display:block; }
+  canvas { display:none; }
+  #guide { position:absolute; inset:6%; border:2px dashed rgba(255,255,255,.55); border-radius:12px; pointer-events:none; }
+  #msg { position:absolute; left:0; right:0; bottom:12px; text-align:center; font-size:13px; text-shadow:0 1px 3px #000; color:#fff; }
+  .card { background:#1b1e24; border:1px solid #2a2f38; border-radius:12px; padding:16px; margin-top:16px; }
+  .p { height:10px; background:#2a2f38; border-radius:5px; overflow:hidden; margin:10px 0; }
+  .p i { display:block; height:100%; width:0; background:#34a853; transition:width .2s; }
+  .stat { font-family: ui-monospace, Consolas, monospace; font-size:12px; color:#9aa0a6; line-height:1.7; }
+  button { background:#2d7ff9; color:#fff; border:0; border-radius:8px; padding:11px 18px; font-size:14px; cursor:pointer; width:100%; margin-top:8px; }
+  button:disabled { background:#3a404b; color:#7a808a; cursor:not-allowed; }
+  .ok { color:#34a853; } .bad { color:#f28b82; } .warn { color:#fdd663; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>二维码喷泉传输 · 接收端</h1>
+  <div class="sub">把屏幕上的二维码放进取景框,保持稳住。可从任意时刻开始扫。</div>
+
+  <div id="view">
+    <video id="video" playsinline autoplay muted></video>
+    <canvas id="canvas"></canvas>
+    <div id="guide"></div>
+    <div id="msg">点下方按钮开启摄像头</div>
+  </div>
+  <button id="startCam">开启摄像头</button>
+
+  <div class="card">
+    <div class="stat" id="stat">等待描述帧…</div>
+    <div class="p"><i id="fill"></i></div>
+    <div class="stat" id="detail"></div>
+    <button id="save" disabled>保存文件</button>
+  </div>
+</div>
+
+<script src="jsqr.min.js"></script>
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const video=$('video'), canvas=$('canvas'), ctx=canvas.getContext('2d',{willReadFrequently:true});
+
+  let K=0, chunk=0, name='', origLen=0, origCrc=0;
+  const srcFrames=new Map();   // idx -> Uint8Array(chunk)
+  const repFrames=new Map();   // idx -> {mask:Uint8Array(K), data:Uint8Array(chunk)}
+  let solved=false, resultBytes=null;
+
+  const b64ToBytes=(b64)=>{ const s=atob(b64),o=new Uint8Array(s.length); for(let i=0;i<s.length;i++)o[i]=s.charCodeAt(i)|0; return o; };
+  function crc32(u8){ let c,crc=0xFFFFFFFF; for(let i=0;i<u8.length;i++){c=(crc^u8[i])&0xFF;for(let k=0;k<8;k++)c=(c&1)?(0xEDB88320^(c>>>1)):(c>>>1);crc=(crc>>>8)^c;} return (crc^0xFFFFFFFF)>>>0; }
+  function xorInto(dst,src){ for(let i=0;i<dst.length;i++) dst[i]^=src[i]||0; }
+
+  function handleText(text){
+    const parts=text.split('|');
+    if(parts[0]==='D' && parts.length===6){
+      const k=parseInt(parts[1],10), ch=parseInt(parts[2],10);
+      if(!k||!ch||k>20000||ch>5000) return;
+      K=k; chunk=ch;
+      name=new TextDecoder().decode(b64ToBytes(parts[3]));
+      origLen=parseInt(parts[4],10); origCrc=parseInt(parts[5],10)>>>0;
+      $('msg').textContent='已识别:'+name+' · 需要 '+K+' 块';
+      update();
+      return;
+    }
+    if(K===0) return;
+    if(parts[0]==='S' && parts.length===3){
+      const idx=parseInt(parts[1],10);
+      const d=b64ToBytes(parts[2]);
+      if(idx<K && d.length>0 && !srcFrames.has(idx)) srcFrames.set(idx,d);
+      update();
+    } else if(parts[0]==='R' && parts.length===4){
+      const idx=parseInt(parts[1],10);
+      const mb=b64ToBytes(parts[2]), d=b64ToBytes(parts[3]);
+      const mask=new Uint8Array(K);
+      for(let b=0;b<K;b++) if(mb[b>>3]&(1<<(b&7))) mask[b]=1;
+      if(!repFrames.has(idx)) repFrames.set(idx,{mask,data:d});
+      update();
+    }
+  }
+
+  function update(){
+    if(solved) return;
+    const got=srcFrames.size+repFrames.size;
+    $('stat').innerHTML='已收 <b>'+got+'</b> / '+K+' 块';
+    $('fill').style.width=Math.min(100,Math.round(got/K*100))+'%';
+    if(got>=K){
+      $('detail').innerHTML='<span class="warn">收集够了,正在解码…</span>';
+      trySolve();
+    } else {
+      $('detail').innerHTML='<span class="warn">收齐任意 '+K+' 块即可还原;漏扫、乱序都不怕</span>';
+    }
+  }
+
+  // GF(2) 高斯消元:每帧是一个方程 mask·X = data
+  function trySolve(){
+    const pivots=new Array(K).fill(null);
+    let rank=0;
+    const feed=(mask,data)=>{
+      if(data.length<chunk) return;
+      const m=mask.slice(), d=data.slice(0,chunk);
+      for(let bit=K-1;bit>=0;bit--){
+        if(!m[bit]) continue;
+        if(pivots[bit]){ xorInto(m,pivots[bit].mask); xorInto(d,pivots[bit].data); }
+        else { pivots[bit]={mask:m.slice(),data:d.slice()}; rank++; return; }
+      }
+    };
+    for(const [idx,d] of srcFrames){ const m=new Uint8Array(K); m[idx]=1; feed(m,d); if(rank===K) break; }
+    if(rank<K) for(const [idx,rb] of repFrames){ feed(rb.mask,rb.data); if(rank===K) break; }
+    if(rank<K){
+      $('detail').innerHTML='<span class="warn">块虽够但线性相关,继续扫不同帧…(已收 '+(srcFrames.size+repFrames.size)+')</span>';
+      return;
+    }
+    // 回代:主元在最高位,pivot 依赖更低位源块 => 必须从低位往高位回代
+    const src=new Array(K);
+    for(let bit=0;bit<K;bit++){
+      const row=pivots[bit], val=row.data.slice();
+      for(let j=0;j<bit;j++) if(row.mask[j] && src[j]) xorInto(val,src[j]);
+      src[bit]=val;
+    }
+    const out=new Uint8Array(origLen);
+    let off=0;
+    for(let i=0;i<K && off<origLen;i++){ const take=Math.min(chunk,origLen-off); out.set(src[i].slice(0,take),off); off+=take; }
+    const ok=(crc32(out)===origCrc);
+    resultBytes=out; solved=true;
+    $('save').disabled=false;
+    $('stat').innerHTML='<span class="ok">✔ 解码完成</span>';
+    $('detail').innerHTML= ok
+      ? '<span class="ok">校验通过 · '+name+' · '+origLen+' 字节</span>'
+      : '<span class="bad">✘ 校验失败(数据可能有误,可重扫)</span>';
+    $('msg').textContent= ok?'可以点保存了':'校验失败';
+  }
+
+  $('save').onclick=()=>{
+    if(!resultBytes) return;
+    const url=URL.createObjectURL(new Blob([resultBytes]));
+    const a=document.createElement('a'); a.href=url; a.download=name||'received.bin'; a.click();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+  };
+
+  function loop(){
+    if(video.readyState===video.HAVE_ENOUGH_DATA){
+      canvas.width=video.videoWidth; canvas.height=video.videoHeight;
+      ctx.drawImage(video,0,0,canvas.width,canvas.height);
+      const img=ctx.getImageData(0,0,canvas.width,canvas.height);
+      const code=window.jsQR?jsQR(img.data,img.width,img.height,{inversionAttempts:'dontInvert'}):null;
+      if(code) handleText(code.data);
+    }
+    requestAnimationFrame(loop);
+  }
+
+  async function start(){
+    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+      $('msg').innerHTML='<span class="bad">无法使用摄像头:请用 HTTPS 打开本页。</span>'; return;
+    }
+    $('startCam').disabled=true;
+    const tries=[
+      {video:{facingMode:{ideal:'environment'}},audio:false},
+      {video:{facingMode:'environment'},audio:false},
+      {video:true,audio:false}
+    ];
+    for(const c of tries){
+      try{
+        const stream=await navigator.mediaDevices.getUserMedia(c);
+        video.srcObject=stream;
+        if(video.play) await video.play();
+        $('startCam').style.display='none';
+        $('msg').textContent='对准屏幕二维码,保持稳住';
+        requestAnimationFrame(loop);
+        return;
+      }catch(e){ /* 换下一组参数重试 */ }
+    }
+    $('startCam').disabled=false;
+    $('msg').innerHTML='<span class="bad">摄像头开启失败,请检查权限后重试</span>';
+  }
+  $('startCam').onclick=start;
+})();
+</script>
+</body>
+</html>
