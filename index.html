@@ -64,6 +64,7 @@
   let K=0, chunk=0, name='', origLen=0, origCrc=0;
   const srcFrames=new Map();   // idx -> Uint8Array(chunk)
   const repFrames=new Map();   // idx -> {mask:Uint8Array(K), data:Uint8Array(chunk)}
+  const pending=[];            // 描述帧到达前先缓存的 S/R 原始文本（2026-12-18）
   let solved=false, resultBytes=null;
   let lastPlainText='', lastPlainAt=0;   // 静态文本去重
 
@@ -95,7 +96,12 @@
       if(K===0) handlePlain(text);
       return;
     }
+    // 已解码完成后，散插的 D 帧仍会不断扫到——直接忽略，避免覆盖
+    // 「可以点保存了」的最终提示。
+    if(solved) return;
 
+    // 描述帧：从 2026-12-18 起发送端会把 D 帧按间隔散播到整段轮播，
+    // 手机从任意时刻加入都能很快拿到参数。重复扫到同一 D 帧是幂等的。
     if(parts[0]==='D' && parts.length===6){
       const k=parseInt(parts[1],10), ch=parseInt(parts[2],10);
       if(!k||!ch||k>20000||ch>5000) return;
@@ -104,10 +110,30 @@
       origLen=parseInt(parts[4],10); origCrc=parseInt(parts[5],10)>>>0;
       $('textCard').style.display='none';
       $('msg').textContent='已识别文件:'+name+' · 需 '+K+' 个源块(漏扫会用修复帧补)';
+      // 关键修复：把「在 D 之前扫到、先缓存起来」的 S/R 帧回放进去。
+      // 旧版这里直接丢弃，导致中途加入必须等一整圈滚回开头。
+      if(pending.length){
+        const buf=pending.splice(0);
+        for(const item of buf) applyFrame(item);
+      }
       update();
       return;
     }
-    if(K===0) return;
+
+    // K===0 说明描述帧还没扫到。旧版直接 return 丢弃——这就是
+    // 「只能读到起始第一帧」的根因。现在先缓存，D 到达后回放。
+    if(K===0){
+      if(pending.length<4096) pending.push(parts);
+      if(pending.length%32===1){
+        $('msg').textContent='已暂存 '+pending.length+' 帧，等参数帧到齐即可解码…';
+      }
+      return;
+    }
+    applyFrame(parts);
+  }
+
+  // 真正把一个 S/R 帧落到 Map 里（K 已知时才可解析 R 帧的 mask）。
+  function applyFrame(parts){
     if(parts[0]==='S' && parts.length===3){
       const idx=parseInt(parts[1],10);
       const d=b64ToBytes(parts[2]);
@@ -205,7 +231,7 @@
 
   $('reset').onclick=()=>{
     K=0; chunk=0; name=''; origLen=0; origCrc=0; solved=false; resultBytes=null;
-    srcFrames.clear(); repFrames.clear(); lastPlainText='';
+    srcFrames.clear(); repFrames.clear(); pending.length=0; lastPlainText='';
     $('textCard').style.display='none';
     $('reset').style.display='none';
     $('save').disabled=true;
